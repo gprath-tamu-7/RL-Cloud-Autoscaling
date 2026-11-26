@@ -6,7 +6,8 @@ This script orchestrates all experiments:
 1. Baseline policies (random, threshold)
 2. Q-Learning with various hyperparameters
 3. SARSA with various hyperparameters
-4. Algorithm comparison
+4. DQN variants, REINFORCE and custom A2C
+5. Algorithm comparison
 
 Usage:
     python scripts/run_baselines.py                    # Run all experiments
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Dict, Any, Optional, Tuple
 
 import numpy as np
+import torch
 import matplotlib.pyplot as plt
 import seaborn as sns
 from tqdm import tqdm
@@ -50,6 +52,8 @@ from agent.reinforce_agent import (
     REINFORCEAgent,
     REINFORCEWithBaseline,
 )
+from agent.a2c_agent import A2CAgent
+from agent.rollout_buffer import RolloutBuffer
 from env_configs import (
     get_config,
     transform_workload,
@@ -986,6 +990,211 @@ def train_reinforce_agent(
     }
 
 
+def train_a2c_agent(
+    env: CloudAutoscalingEnv,
+    n_episodes: int = 1000,
+    learning_rate: float = 3e-4,
+    discount_factor: float = 0.99,
+    hidden_dim: int = 128,
+    gae_lambda: float = 0.95,
+    rollout_steps: int = 128,
+    entropy_coef: float = 0.01,
+    value_coef: float = 0.5,
+    max_grad_norm: float = 0.5,
+    normalize_advantages: bool = False,
+    seed: int = 42,
+    skip_if_exists: bool = True,
+) -> Dict[str, Any]:
+    """Train custom A2C agent and return experiment metrics."""
+
+    if n_episodes <= 0 or rollout_steps <= 0:
+        raise ValueError("Episodes and rollout steps must be positive.")
+
+    config = {
+        "algorithm": "a2c",
+        "n_episodes": n_episodes,
+        "learning_rate": learning_rate,
+        "discount_factor": discount_factor,
+        "hidden_dim": hidden_dim,
+        "gae_lambda": gae_lambda,
+        "rollout_steps": rollout_steps,
+        "entropy_coef": entropy_coef,
+        "value_coef": value_coef,
+        "max_grad_norm": max_grad_norm,
+        "normalize_advantages": normalize_advantages,
+        "seed": seed,
+        "workload_type": WORKLOAD_TYPE,
+    }
+
+    # Reuse existing model-loading infrastructure.
+    if skip_if_exists:
+        existing_model = find_existing_model(
+            "a2c", n_episodes, workload=WORKLOAD_TYPE
+        )
+        if existing_model:
+            agent, save_data = load_model(existing_model)
+            metadata = save_data["metadata"]
+            if all(metadata.get(key) == value for key, value in config.items()):
+                logger.info(f"Reusing existing A2C model: {existing_model}")
+                return {
+                    "agent": agent,
+                    **metadata,
+                    "loaded_from": str(existing_model),
+                }
+            logger.info("Existing model configuration differs. Retraining.")
+
+    # Reproducibility.
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    logger.info("=" * 50)
+    logger.info("Training A2C Agent")
+    for key, value in config.items():
+        logger.info(f"  {key}: {value}")
+
+    if USE_WANDB and WANDB_AVAILABLE:
+        init_wandb(
+            name=f"a2c-lr{learning_rate:.0e}",
+            config=config,
+            tags=["actor-critic", "a2c"],
+            group="actor-critic",
+            job_type="train",
+        )
+
+    agent = A2CAgent(
+        state_dim=len(env.observation_space.nvec),
+        action_dim=env.action_space.n,
+        learning_rate=learning_rate,
+        gamma=discount_factor,
+        hidden_dim=hidden_dim,
+        gae_lambda=gae_lambda,
+        rollout_steps=rollout_steps,
+        entropy_coef=entropy_coef,
+        value_coef=value_coef,
+        max_grad_norm=max_grad_norm,
+        normalize_advantages=normalize_advantages,
+    )
+
+    buffer = RolloutBuffer(
+        gamma=discount_factor,
+        gae_lambda=gae_lambda,
+    )
+
+    episode_rewards = []
+    episode_sla = []
+    episode_losses = []
+    episode_actor_losses = []
+    episode_critic_losses = []
+    episode_entropies = []
+    episode_lengths = []
+    total_steps = 0
+
+    with tqdm(range(n_episodes), desc="A2C Training", leave=False) as pbar:
+        for ep in pbar:
+            state, info = env.reset(seed=seed + ep)
+            state = state.astype(np.float32).flatten()
+            total_reward = 0.0
+            sla_violations = 0
+            episode_steps = 0
+            done = False
+            update_metrics = []
+
+            while not done:
+                action, log_prob, value = agent.sample_action(state)
+                next_state, reward, terminated, truncated, info = env.step(action)
+                next_state = next_state.astype(np.float32).flatten()
+                done = terminated or truncated
+
+                # Bootstrap on truncation, but not on true termination.
+                next_value = 0.0 if terminated else agent.get_value(next_state)
+                buffer.add(
+                    state=state,
+                    action=action,
+                    reward=reward,
+                    value=value,
+                    next_value=next_value,
+                    log_prob=log_prob,
+                    terminated=terminated,
+                    truncated=truncated,
+                )
+
+                total_reward += float(reward)
+                sla_violations += int(info.get("sla_violation", 0))
+                episode_steps += 1
+                total_steps += 1
+                state = next_state
+
+                # One update per rollout; A2CAgent.update clears the buffer.
+                if len(buffer) >= rollout_steps or done:
+                    metrics = agent.update(buffer)
+                    if not all(np.isfinite(v) for v in metrics.values()):
+                        raise FloatingPointError(
+                            f"Non-finite A2C metrics at episode {ep + 1}"
+                        )
+                    update_metrics.append(metrics)
+
+            avg_loss = float(np.mean([m["loss"] for m in update_metrics]))
+            avg_actor_loss = float(np.mean([m["actor_loss"] for m in update_metrics]))
+            avg_critic_loss = float(np.mean([m["critic_loss"] for m in update_metrics]))
+            avg_entropy = float(np.mean([m["entropy"] for m in update_metrics]))
+
+            episode_rewards.append(total_reward)
+            episode_sla.append(sla_violations)
+            episode_losses.append(avg_loss)
+            episode_actor_losses.append(avg_actor_loss)
+            episode_critic_losses.append(avg_critic_loss)
+            episode_entropies.append(avg_entropy)
+            episode_lengths.append(episode_steps)
+
+            pbar.set_postfix(
+                reward=f"{total_reward:.2f}",
+                sla=sla_violations,
+                loss=f"{avg_loss:.2f}",
+            )
+
+            if USE_WANDB and WANDB_AVAILABLE:
+                log_episode(ep, total_reward, sla_violations, epsilon=0.0, loss=avg_loss)
+
+            if n_episodes <= 10 or (ep + 1) % 100 == 0 or ep + 1 == n_episodes:
+                logger.info(
+                    f"Episode {ep + 1}/{n_episodes}: "
+                    f"reward={total_reward:.2f}, "
+                    f"sla={sla_violations}, loss={avg_loss:.4f}"
+                )
+
+    # Match the existing final-100-episode reporting convention.
+    final_reward = float(np.mean(episode_rewards[-100:]))
+    final_sla = float(np.mean(episode_sla[-100:]))
+    logger.info(
+        f"A2C training complete: final_reward={final_reward:.2f}, "
+        f"final_sla={final_sla:.2f}"
+    )
+    logger.info(f"Total environment steps: {total_steps}")
+    logger.info(f"Total policy updates: {agent.update_count}")
+
+    if USE_WANDB and WANDB_AVAILABLE:
+        log_summary(final_reward, final_sla, best_reward=max(episode_rewards))
+        finish_run()
+
+    metadata = {
+        **config,
+        "episode_rewards": episode_rewards,
+        "episode_sla": episode_sla,
+        "episode_losses": episode_losses,
+        "episode_actor_losses": episode_actor_losses,
+        "episode_critic_losses": episode_critic_losses,
+        "episode_entropies": episode_entropies,
+        "episode_lengths": episode_lengths,
+        "mean_reward": final_reward,
+        "mean_sla": final_sla,
+        "total_steps": total_steps,
+        "total_updates": agent.update_count,
+    }
+    save_model(agent, "a2c", n_episodes, metadata)
+
+    return {"agent": agent, **metadata}
+
+
 def save_results(results: Dict[str, Any], results_dir: Path, plots_dir: Path) -> None:
     """Save experiment results to JSON and plots."""
     logger.info("=" * 50)
@@ -1059,7 +1268,7 @@ def save_results(results: Dict[str, Any], results_dir: Path, plots_dir: Path) ->
             rewards.append(results["sarsa"]["mean_reward"])
 
         # Add deep RL results
-        for agent_type in ["dqn", "double_dqn", "dueling_dqn"]:
+        for agent_type in ["dqn", "double_dqn", "dueling_dqn", "reinforce", "a2c"]:
             if agent_type in results:
                 algorithms.append(agent_type.upper().replace("_", " "))
                 rewards.append(results[agent_type]["mean_reward"])
@@ -1098,6 +1307,7 @@ def main():
             "double-dqn",
             "dueling-dqn",
             "reinforce",
+            "a2c",
             "baselines",
         ],
         default="all",
@@ -1210,6 +1420,7 @@ def main():
     run_double_dqn = args.algo in ["all", "deep", "double-dqn"]
     run_dueling_dqn = args.algo in ["all", "deep", "dueling-dqn"]
     run_reinforce = args.algo in ["all", "deep", "reinforce"]
+    run_a2c = args.algo in ["all", "deep", "a2c"]
 
     # Whether to skip training if model exists
     skip_if_exists = not args.force
@@ -1280,6 +1491,13 @@ def main():
         )
         save_results(results, results_dir, plots_dir)  # Save final results
 
+    # Run A2C (Advantage Actor-Critic)
+    if run_a2c:
+        results["a2c"] = train_a2c_agent(
+            env, n_episodes=n_episodes, seed=args.seed, skip_if_exists=skip_if_exists
+        )
+        save_results(results, results_dir, plots_dir)
+
     # Calculate elapsed time
     elapsed_time = datetime.now() - start_time
 
@@ -1324,6 +1542,11 @@ def main():
     if "reinforce" in results:
         logger.info(
             f"REINFORCE: reward={results['reinforce']['mean_reward']:.2f}, sla={results['reinforce']['mean_sla']:.2f}"
+        )
+
+    if "a2c" in results:
+        logger.info(
+            f"A2C: reward={results['a2c']['mean_reward']:.2f}, sla={results['a2c']['mean_sla']:.2f}"
         )
 
     logger.info("=" * 60)
