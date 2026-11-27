@@ -14,7 +14,7 @@ Usage:
 
 Tuned configuration (best results found; see the sweep notes below):
     python scripts/train_ppo.py --episodes 100 --one-hot-states \
-        --reward-scale 0.02 --ppo-epochs 10 --anneal-lr \
+        --reward-scale 0.02 --ppo-epochs 10 --gamma 0.95 --anneal-lr \
         --eval-every 5 --keep-best
 
 Why these settings:
@@ -30,6 +30,12 @@ Why these settings:
   end of training instead of late policy drift.
 - --eval-every 5 --keep-best: restore the best greedy policy seen, which
   guards against occasional late collapses on a single seed.
+- --gamma 0.95: the payoff of a scaling decision arrives within a few
+  steps; a shorter horizon helped on the bursty workload.
+- --history-len N --include-prev-action (optional): agent-side memory.
+  Single runs exceeded the best memoryless policy on smooth (up to ~6060)
+  but not reliably within 100 episodes; with 300 episodes, a history of 2
+  beat the threshold baseline on bursty for all three seeds tested.
 """
 
 import argparse
@@ -59,6 +65,60 @@ from env_configs import transform_workload  # noqa: E402
 logger = logging.getLogger("train_ppo")
 
 
+class ObservationHistory:
+    """
+    Agent-side memory: concatenate the last `history_len` observations and,
+    optionally, the previous action. The environment is unchanged; the
+    policy simply sees a short window of its own past inputs, which lets it
+    infer demand direction that the single-step state does not expose.
+
+    With history_len=1 and include_prev_action=False the features are the
+    raw observation, so the default behaviour is unchanged.
+    """
+
+    def __init__(self, nvec, history_len: int = 1,
+                 include_prev_action: bool = False, n_actions: int = 3):
+        if history_len < 1:
+            raise ValueError("history_len must be at least 1.")
+        self.nvec = [int(n) for n in nvec]
+        self.history_len = history_len
+        self.include_prev_action = include_prev_action
+        self.n_actions = n_actions
+        self._frames = []
+        self._prev_action = 1  # the environment starts from "hold"
+
+    @property
+    def dims(self):
+        """Number of categories for each output feature (for one-hot)."""
+        dims = self.nvec * self.history_len
+        return dims + [self.n_actions] if self.include_prev_action else dims
+
+    @property
+    def scale(self):
+        """Per-feature divisor mapping each feature to [0, 1]."""
+        return np.clip(np.asarray(self.dims, dtype=np.float32) - 1, 1, None)
+
+    def reset(self, obs) -> np.ndarray:
+        obs = np.asarray(obs, dtype=np.float32).flatten()
+        # Pad the window with the first observation.
+        self._frames = [obs] * self.history_len
+        self._prev_action = 1
+        return self._features()
+
+    def step(self, obs, action: int) -> np.ndarray:
+        obs = np.asarray(obs, dtype=np.float32).flatten()
+        self._frames = self._frames[1:] + [obs]
+        self._prev_action = int(action)
+        return self._features()
+
+    def _features(self) -> np.ndarray:
+        # Oldest frame first, newest last.
+        parts = list(self._frames)
+        if self.include_prev_action:
+            parts.append(np.array([self._prev_action], dtype=np.float32))
+        return np.concatenate(parts).astype(np.float32)
+
+
 def train_ppo_agent(
     env: CloudAutoscalingEnv,
     n_episodes: int = 1000,
@@ -79,6 +139,8 @@ def train_ppo_agent(
     reward_scale: float = 1.0,
     normalize_states: bool = False,
     one_hot_states: bool = False,
+    history_len: int = 1,
+    include_prev_action: bool = False,
     anneal_lr: bool = False,
     eval_every: int = 0,
     keep_best: bool = False,
@@ -114,6 +176,8 @@ def train_ppo_agent(
         "reward_scale": reward_scale,
         "normalize_states": normalize_states,
         "one_hot_states": one_hot_states,
+        "history_len": history_len,
+        "include_prev_action": include_prev_action,
         "anneal_lr": anneal_lr,
         "eval_every": eval_every,
         "keep_best": keep_best,
@@ -132,16 +196,17 @@ def train_ppo_agent(
     # One update per full rollout plus one flush at each episode end.
     episode_length = len(env.workload_data)
     total_updates = n_episodes * math.ceil(episode_length / rollout_steps)
-    state_scale = (
-        (env.observation_space.nvec - 1).clip(min=1).astype(np.float32)
-        if normalize_states else None
+    features = ObservationHistory(
+        env.observation_space.nvec,
+        history_len=history_len,
+        include_prev_action=include_prev_action,
+        n_actions=env.action_space.n,
     )
-    one_hot_dims = (
-        [int(n) for n in env.observation_space.nvec] if one_hot_states else None
-    )
+    state_scale = features.scale if normalize_states else None
+    one_hot_dims = features.dims if one_hot_states else None
 
     agent = PPOAgent(
-        state_dim=len(env.observation_space.nvec),
+        state_dim=len(features.dims),
         action_dim=env.action_space.n,
         learning_rate=learning_rate,
         gamma=discount_factor,
@@ -163,6 +228,8 @@ def train_ppo_agent(
         total_updates=total_updates,
         seed=seed,
     )
+    # Evaluation must build the same features as training.
+    agent.features = features
     buffer = RolloutBuffer(gamma=discount_factor, gae_lambda=gae_lambda)
 
     history = {
@@ -185,8 +252,8 @@ def train_ppo_agent(
     best_state_dict = None
 
     for ep in range(n_episodes):
-        state, info = env.reset(seed=seed + ep)
-        state = state.astype(np.float32).flatten()
+        obs, info = env.reset(seed=seed + ep)
+        state = features.reset(obs)
         total_reward = 0.0
         sla_violations = 0
         episode_steps = 0
@@ -195,8 +262,8 @@ def train_ppo_agent(
 
         while not done:
             action, log_prob, value = agent.sample_action(state)
-            next_state, reward, terminated, truncated, info = env.step(action)
-            next_state = next_state.astype(np.float32).flatten()
+            next_obs, reward, terminated, truncated, info = env.step(action)
+            next_state = features.step(next_obs, action)
             done = terminated or truncated
 
             # Bootstrap on truncation, but not on true termination.
@@ -302,11 +369,14 @@ def evaluate_agent(env, agent, n_episodes: int = 10, seed: int = 10_000,
     """Evaluate a trained agent (greedy argmax, or sampling from the policy)."""
     rewards, slas = [], []
     for ep in range(n_episodes):
-        state, _ = env.reset(seed=seed + ep)
+        features = getattr(agent, "features", None)
+        obs, _ = env.reset(seed=seed + ep)
+        state = features.reset(obs) if features is not None else obs
         done, total, sla = False, 0.0, 0
         while not done:
             action = agent.select_action(state, training=not greedy)
-            state, reward, terminated, truncated, info = env.step(action)
+            obs, reward, terminated, truncated, info = env.step(action)
+            state = features.step(obs, action) if features is not None else obs
             done = terminated or truncated
             total += float(reward)
             sla += int(info.get("sla_violation", 0))
@@ -351,6 +421,10 @@ def main():
                    help="Scale each state feature to [0, 1]")
     p.add_argument("--one-hot-states", action="store_true",
                    help="One-hot encode each discrete state feature")
+    p.add_argument("--history-len", type=int, default=1,
+                   help="Number of recent observations the agent sees")
+    p.add_argument("--include-prev-action", action="store_true",
+                   help="Add the previous action to the agent's input")
     p.add_argument("--anneal-lr", action="store_true",
                    help="Linearly decay the learning rate to zero")
     p.add_argument("--eval-every", type=int, default=0,
@@ -386,6 +460,8 @@ def main():
         reward_scale=args.reward_scale,
         normalize_states=args.normalize_states,
         one_hot_states=args.one_hot_states,
+        history_len=args.history_len,
+        include_prev_action=args.include_prev_action,
         anneal_lr=args.anneal_lr,
         eval_every=args.eval_every,
         keep_best=args.keep_best,
