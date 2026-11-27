@@ -9,7 +9,7 @@ gradient clipping.
 Reuses the shared ActorCriticNetwork and RolloutBuffer.
 """
 
-from typing import Dict, Optional
+from typing import Dict, Optional, Sequence
 
 import numpy as np
 import torch
@@ -48,6 +48,10 @@ class PPOAgent:
         normalize_advantages: bool = True,
         clip_value_loss: bool = False,
         target_kl: Optional[float] = None,
+        state_scale: Optional[Sequence[float]] = None,
+        one_hot_dims: Optional[Sequence[int]] = None,
+        anneal_lr: bool = False,
+        total_updates: Optional[int] = None,
         seed: Optional[int] = 42,
         device: str = "cpu",
     ):
@@ -74,8 +78,43 @@ class PPOAgent:
         self.normalize_advantages = normalize_advantages
         self.clip_value_loss = clip_value_loss
         self.target_kl = target_kl
+        self.anneal_lr = anneal_lr
+        self.total_updates = total_updates
+        if anneal_lr and (total_updates is None or total_updates <= 0):
+            raise ValueError("anneal_lr requires a positive total_updates.")
         self.seed = seed
         self.device = torch.device(device)
+
+        # Optional per-feature divisor so discrete observations reach the
+        # network in [0, 1] (e.g. the observation space's nvec - 1).
+        if state_scale is None:
+            self.state_scale = None
+        else:
+            scale = torch.as_tensor(state_scale, dtype=torch.float32)
+            if scale.numel() != state_dim or torch.any(scale <= 0):
+                raise ValueError(
+                    "state_scale must have state_dim positive entries."
+                )
+            self.state_scale = scale.to(self.device)
+
+        # Optional one-hot encoding of each discrete feature (e.g. the
+        # observation space's nvec). The network then sees sum(dims) inputs,
+        # so neighbouring levels such as capacity 4 and 5 are not forced to
+        # share a policy through a near-identical scalar input.
+        if one_hot_dims is not None and state_scale is not None:
+            raise ValueError("Use either state_scale or one_hot_dims, not both.")
+        if one_hot_dims is None:
+            self.one_hot_dims = None
+            network_input_dim = state_dim
+        else:
+            dims = [int(d) for d in one_hot_dims]
+            if len(dims) != state_dim or any(d <= 0 for d in dims):
+                raise ValueError(
+                    "one_hot_dims must have state_dim positive entries."
+                )
+            self.one_hot_dims = dims
+            network_input_dim = sum(dims)
+        self.network_input_dim = network_input_dim
 
         # Seed before building the network so initial weights are reproducible.
         if seed is not None:
@@ -84,7 +123,7 @@ class PPOAgent:
 
         # Shared actor-critic network
         self.model = ActorCriticNetwork(
-            state_dim=state_dim,
+            state_dim=network_input_dim,
             action_dim=action_dim,
             hidden_dim=hidden_dim,
         ).to(self.device)
@@ -100,14 +139,31 @@ class PPOAgent:
         self.gradient_steps = 0  # number of minibatch optimizer steps
         self.total_loss = 0.0
 
+    def _preprocess(self, states: torch.Tensor) -> torch.Tensor:
+        """Apply the optional scaling or one-hot encoding to raw states."""
+
+        if self.one_hot_dims is not None:
+            features = [
+                F.one_hot(
+                    states[:, i].long().clamp(0, dim - 1), num_classes=dim
+                ).float()
+                for i, dim in enumerate(self.one_hot_dims)
+            ]
+            return torch.cat(features, dim=-1)
+        if self.state_scale is None:
+            return states
+        return states / self.state_scale
+
     def _state_tensor(self, state):
         """Convert an environment observation into a batched tensor."""
 
-        return torch.as_tensor(
-            np.asarray(state, dtype=np.float32).flatten(),
-            dtype=torch.float32,
-            device=self.device,
-        ).unsqueeze(0)
+        return self._preprocess(
+            torch.as_tensor(
+                np.asarray(state, dtype=np.float32).flatten(),
+                dtype=torch.float32,
+                device=self.device,
+            ).unsqueeze(0)
+        )
 
     @torch.no_grad()
     def select_action(
@@ -183,12 +239,19 @@ class PPOAgent:
             normalize_advantages=self.normalize_advantages,
         )
 
-        states = batch["states"]
+        # The buffer stores raw observations; scale them like at rollout time.
+        states = self._preprocess(batch["states"])
         actions = batch["actions"]
         old_log_probs = batch["old_log_probs"].detach()
         old_values = batch["values"].detach()
         advantages = batch["advantages"].detach()
         returns = batch["returns"].detach()
+
+        # Optional linear learning-rate decay to zero over training.
+        if self.anneal_lr:
+            frac = max(0.0, 1.0 - self.update_count / self.total_updates)
+            for group in self.optimizer.param_groups:
+                group["lr"] = self.learning_rate * frac
 
         n_samples = states.shape[0]
         minibatch_size = min(self.minibatch_size, n_samples)
@@ -309,6 +372,7 @@ class PPOAgent:
         metrics = {key: float(np.mean(vals)) for key, vals in stats.items()}
         metrics["epochs_completed"] = float(epochs_completed)
         metrics["early_stopped"] = float(early_stopped)
+        metrics["learning_rate"] = float(self.optimizer.param_groups[0]["lr"])
 
         # Update training statistics
         self.update_count += 1

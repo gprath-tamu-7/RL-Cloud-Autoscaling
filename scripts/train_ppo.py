@@ -11,10 +11,31 @@ Usage:
     python scripts/train_ppo.py --episodes 10
     python scripts/train_ppo.py --episodes 100
     python scripts/train_ppo.py --episodes 100 --clip-epsilon 0.1 --ppo-epochs 8
+
+Tuned configuration (best results found; see the sweep notes below):
+    python scripts/train_ppo.py --episodes 100 --one-hot-states \
+        --reward-scale 0.02 --ppo-epochs 10 --anneal-lr \
+        --eval-every 5 --keep-best
+
+Why these settings:
+- --one-hot-states: the smooth workload visits only ~8 states, and the
+  decisive one (high utilization at 4 units) is seen 2-3 times per episode.
+  With raw or scaled integer inputs the network copies the "hold" action
+  from its frequent neighbour (high utilization at max capacity), so the
+  greedy policy never scales up. One-hot inputs keep those states apart.
+- --reward-scale 0.02: raw step rewards span roughly -60..+15, so critic
+  losses reach thousands and dominate the shared gradient-norm clip,
+  starving the actor. Scaling keeps both losses comparable.
+- --ppo-epochs 10, --anneal-lr: more reuse of each rollout, then a stable
+  end of training instead of late policy drift.
+- --eval-every 5 --keep-best: restore the best greedy policy seen, which
+  guards against occasional late collapses on a single seed.
 """
 
 import argparse
+import copy
 import json
+import math
 import logging
 import sys
 from datetime import datetime
@@ -55,6 +76,12 @@ def train_ppo_agent(
     normalize_advantages: bool = True,
     clip_value_loss: bool = False,
     target_kl: Optional[float] = None,
+    reward_scale: float = 1.0,
+    normalize_states: bool = False,
+    one_hot_states: bool = False,
+    anneal_lr: bool = False,
+    eval_every: int = 0,
+    keep_best: bool = False,
     seed: int = 42,
     save: bool = True,
 ) -> Dict[str, Any]:
@@ -62,6 +89,10 @@ def train_ppo_agent(
 
     if n_episodes <= 0:
         raise ValueError("n_episodes must be positive.")
+    if reward_scale <= 0:
+        raise ValueError("reward_scale must be positive.")
+    if keep_best and eval_every <= 0:
+        raise ValueError("keep_best requires eval_every > 0.")
 
     config = {
         "algorithm": "ppo",
@@ -80,6 +111,12 @@ def train_ppo_agent(
         "normalize_advantages": normalize_advantages,
         "clip_value_loss": clip_value_loss,
         "target_kl": target_kl,
+        "reward_scale": reward_scale,
+        "normalize_states": normalize_states,
+        "one_hot_states": one_hot_states,
+        "anneal_lr": anneal_lr,
+        "eval_every": eval_every,
+        "keep_best": keep_best,
         "seed": seed,
         "workload_type": rb.WORKLOAD_TYPE,
     }
@@ -91,6 +128,17 @@ def train_ppo_agent(
     logger.info("Training PPO Agent")
     for key, value in config.items():
         logger.info(f"  {key}: {value}")
+
+    # One update per full rollout plus one flush at each episode end.
+    episode_length = len(env.workload_data)
+    total_updates = n_episodes * math.ceil(episode_length / rollout_steps)
+    state_scale = (
+        (env.observation_space.nvec - 1).clip(min=1).astype(np.float32)
+        if normalize_states else None
+    )
+    one_hot_dims = (
+        [int(n) for n in env.observation_space.nvec] if one_hot_states else None
+    )
 
     agent = PPOAgent(
         state_dim=len(env.observation_space.nvec),
@@ -109,6 +157,10 @@ def train_ppo_agent(
         normalize_advantages=normalize_advantages,
         clip_value_loss=clip_value_loss,
         target_kl=target_kl,
+        state_scale=state_scale,
+        one_hot_dims=one_hot_dims,
+        anneal_lr=anneal_lr,
+        total_updates=total_updates,
         seed=seed,
     )
     buffer = RolloutBuffer(gamma=discount_factor, gae_lambda=gae_lambda)
@@ -123,8 +175,14 @@ def train_ppo_agent(
         "episode_approx_kl": [],
         "episode_clip_fractions": [],
         "episode_lengths": [],
+        "eval_episodes": [],
+        "eval_rewards": [],
+        "eval_sla": [],
     }
     total_steps = 0
+    best_eval_reward = -math.inf
+    best_episode = None
+    best_state_dict = None
 
     for ep in range(n_episodes):
         state, info = env.reset(seed=seed + ep)
@@ -143,10 +201,11 @@ def train_ppo_agent(
 
             # Bootstrap on truncation, but not on true termination.
             next_value = 0.0 if terminated else agent.get_value(next_state)
+            # Learning uses scaled rewards; reporting uses raw rewards.
             buffer.add(
                 state=state,
                 action=action,
-                reward=reward,
+                reward=float(reward) * reward_scale,
                 value=value,
                 next_value=next_value,
                 log_prob=log_prob,
@@ -182,6 +241,17 @@ def train_ppo_agent(
         history["episode_clip_fractions"].append(avg("clip_fraction"))
         history["episode_lengths"].append(episode_steps)
 
+        # Periodic greedy evaluation, optionally tracking the best policy.
+        if eval_every > 0 and ((ep + 1) % eval_every == 0 or ep + 1 == n_episodes):
+            eval_reward, eval_sla = evaluate_agent(env, agent, n_episodes=1)
+            history["eval_episodes"].append(ep + 1)
+            history["eval_rewards"].append(eval_reward)
+            history["eval_sla"].append(eval_sla)
+            if eval_reward > best_eval_reward:
+                best_eval_reward = eval_reward
+                best_episode = ep + 1
+                best_state_dict = copy.deepcopy(agent.model.state_dict())
+
         if n_episodes <= 10 or (ep + 1) % 10 == 0 or ep + 1 == n_episodes:
             logger.info(
                 f"Episode {ep + 1}/{n_episodes}: "
@@ -189,6 +259,13 @@ def train_ppo_agent(
                 f"loss={avg('loss'):.4f}, entropy={avg('entropy'):.3f}, "
                 f"kl={avg('approx_kl'):.5f}, clip={avg('clip_fraction'):.3f}"
             )
+
+    if keep_best and best_state_dict is not None:
+        agent.model.load_state_dict(best_state_dict)
+        logger.info(
+            f"Restored best greedy policy from episode {best_episode} "
+            f"(eval reward={best_eval_reward:.2f})"
+        )
 
     # Match the existing final-100-episode reporting convention.
     final_reward = float(np.mean(history["episode_rewards"][-100:]))
@@ -209,6 +286,10 @@ def train_ppo_agent(
         "total_steps": total_steps,
         "total_updates": agent.update_count,
         "total_gradient_steps": agent.gradient_steps,
+        "best_eval_reward": (
+            best_eval_reward if best_episode is not None else None
+        ),
+        "best_episode": best_episode,
     }
     if save:
         rb.save_model(agent, "ppo", n_episodes, metadata)
@@ -264,6 +345,18 @@ def main():
     p.add_argument("--no-normalize-advantages", action="store_true")
     p.add_argument("--clip-value-loss", action="store_true")
     p.add_argument("--target-kl", type=float, default=None)
+    p.add_argument("--reward-scale", type=float, default=1.0,
+                   help="Multiply rewards by this before learning")
+    p.add_argument("--normalize-states", action="store_true",
+                   help="Scale each state feature to [0, 1]")
+    p.add_argument("--one-hot-states", action="store_true",
+                   help="One-hot encode each discrete state feature")
+    p.add_argument("--anneal-lr", action="store_true",
+                   help="Linearly decay the learning rate to zero")
+    p.add_argument("--eval-every", type=int, default=0,
+                   help="Greedy-evaluate every N episodes (0 = off)")
+    p.add_argument("--keep-best", action="store_true",
+                   help="Restore the best greedy-evaluated policy at the end")
     p.add_argument("--eval-episodes", type=int, default=10)
     p.add_argument("--no-save", action="store_true")
     args = p.parse_args()
@@ -290,6 +383,12 @@ def main():
         normalize_advantages=not args.no_normalize_advantages,
         clip_value_loss=args.clip_value_loss,
         target_kl=args.target_kl,
+        reward_scale=args.reward_scale,
+        normalize_states=args.normalize_states,
+        one_hot_states=args.one_hot_states,
+        anneal_lr=args.anneal_lr,
+        eval_every=args.eval_every,
+        keep_best=args.keep_best,
         seed=args.seed,
         save=not args.no_save,
     )

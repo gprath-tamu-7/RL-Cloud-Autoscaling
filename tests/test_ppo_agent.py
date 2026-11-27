@@ -272,3 +272,53 @@ def test_ppo_env_episode():
 
     assert steps > 0
     assert agent.update_count >= 1
+
+
+def test_ppo_one_hot_states():
+    """One-hot encoding widens the network input and keeps updates working."""
+    agent = PPOAgent(one_hot_dims=[3, 5, 3], seed=0)
+
+    assert agent.network_input_dim == 11
+    encoded = agent._state_tensor(np.array([2, 4, 0]))
+    assert encoded.shape == (1, 11)
+    assert encoded.sum().item() == 3.0
+    assert encoded[0, 2] == 1.0  # utilization level 2
+    assert encoded[0, 3 + 4] == 1.0  # capacity level 4
+    assert encoded[0, 8 + 0] == 1.0  # trend 0
+
+    action = agent.select_action(np.array([1, 2, 1]), training=False)
+    assert action in (0, 1, 2)
+    metrics = agent.update(_fill_buffer(agent, 64))
+    assert np.isfinite(metrics["loss"])
+
+
+def test_ppo_state_scale():
+    """State scaling divides each feature before it reaches the network."""
+    agent = PPOAgent(state_scale=[2.0, 4.0, 2.0], seed=0)
+
+    scaled = agent._state_tensor(np.array([2, 4, 1]))
+    assert torch.allclose(scaled, torch.tensor([[1.0, 1.0, 0.5]]))
+    metrics = agent.update(_fill_buffer(agent, 64))
+    assert np.isfinite(metrics["loss"])
+
+
+def test_ppo_invalid_state_encoding():
+    with pytest.raises(ValueError):
+        PPOAgent(state_scale=[1.0, 1.0])
+    with pytest.raises(ValueError):
+        PPOAgent(state_scale=[1.0, 0.0, 1.0])
+    with pytest.raises(ValueError):
+        PPOAgent(one_hot_dims=[3, 5])
+    with pytest.raises(ValueError):
+        PPOAgent(one_hot_dims=[3, 5, 3], state_scale=[2.0, 4.0, 2.0])
+
+
+def test_ppo_anneal_lr():
+    """Annealing decays the learning rate linearly with completed updates."""
+    agent = PPOAgent(anneal_lr=True, total_updates=4, learning_rate=1e-3, seed=0)
+
+    lrs = [agent.update(_fill_buffer(agent, 32))["learning_rate"] for _ in range(4)]
+    assert lrs == pytest.approx([1e-3, 7.5e-4, 5e-4, 2.5e-4])
+
+    with pytest.raises(ValueError):
+        PPOAgent(anneal_lr=True)
