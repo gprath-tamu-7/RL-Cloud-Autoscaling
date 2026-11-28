@@ -32,6 +32,9 @@ Why these settings:
   guards against occasional late collapses on a single seed.
 - --gamma 0.95: the payoff of a scaling decision arrives within a few
   steps; a shorter horizon helped on the bursty workload.
+- Bursty workload: --lr 1e-3 --rollout-steps 256 --entropy-coef 0.003
+  improved the 10-seed mean from -13280 to -13051 (threshold -13365) but
+  made smooth slightly less reliable, so it is a per-workload setting.
 - --history-len N --include-prev-action (optional): agent-side memory.
   Single runs exceeded the best memoryless policy on smooth (up to ~6060)
   but not reliably within 100 episodes; with 300 episodes, a history of 2
