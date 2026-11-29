@@ -57,3 +57,22 @@ def test_train_with_history_and_keep_best():
     # The restored policy reproduces its recorded greedy score.
     reward, _ = evaluate_agent(env, agent, n_episodes=1)
     assert reward == pytest.approx(result["best_eval_reward"])
+
+
+def test_trained_agent_pickles_and_reloads():
+    """Saved agents must load outside train_ppo.py (e.g. from run_baselines)."""
+    import pickle
+
+    env = CloudAutoscalingEnv(
+        workload_data=np.linspace(20, 90, 40).astype(np.float32), seed=0
+    )
+    agent = train_ppo_agent(
+        env, n_episodes=1, rollout_steps=16, one_hot_states=True,
+        history_len=2, include_prev_action=True, seed=0, save=False,
+    )["agent"]
+    assert type(agent.features).__module__ == "agent.ppo_agent"
+
+    restored = pickle.loads(pickle.dumps(agent))
+    assert evaluate_agent(env, restored, n_episodes=1) == evaluate_agent(
+        env, agent, n_episodes=1
+    )

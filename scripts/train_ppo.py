@@ -61,65 +61,11 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 import run_baselines as rb  # noqa: E402
 from agent.cloud_autoscaling_env import CloudAutoscalingEnv  # noqa: E402
-from agent.ppo_agent import PPOAgent  # noqa: E402
+from agent.ppo_agent import ObservationHistory, PPOAgent  # noqa: E402
 from agent.rollout_buffer import RolloutBuffer  # noqa: E402
 from env_configs import transform_workload  # noqa: E402
 
 logger = logging.getLogger("train_ppo")
-
-
-class ObservationHistory:
-    """
-    Agent-side memory: concatenate the last `history_len` observations and,
-    optionally, the previous action. The environment is unchanged; the
-    policy simply sees a short window of its own past inputs, which lets it
-    infer demand direction that the single-step state does not expose.
-
-    With history_len=1 and include_prev_action=False the features are the
-    raw observation, so the default behaviour is unchanged.
-    """
-
-    def __init__(self, nvec, history_len: int = 1,
-                 include_prev_action: bool = False, n_actions: int = 3):
-        if history_len < 1:
-            raise ValueError("history_len must be at least 1.")
-        self.nvec = [int(n) for n in nvec]
-        self.history_len = history_len
-        self.include_prev_action = include_prev_action
-        self.n_actions = n_actions
-        self._frames = []
-        self._prev_action = 1  # the environment starts from "hold"
-
-    @property
-    def dims(self):
-        """Number of categories for each output feature (for one-hot)."""
-        dims = self.nvec * self.history_len
-        return dims + [self.n_actions] if self.include_prev_action else dims
-
-    @property
-    def scale(self):
-        """Per-feature divisor mapping each feature to [0, 1]."""
-        return np.clip(np.asarray(self.dims, dtype=np.float32) - 1, 1, None)
-
-    def reset(self, obs) -> np.ndarray:
-        obs = np.asarray(obs, dtype=np.float32).flatten()
-        # Pad the window with the first observation.
-        self._frames = [obs] * self.history_len
-        self._prev_action = 1
-        return self._features()
-
-    def step(self, obs, action: int) -> np.ndarray:
-        obs = np.asarray(obs, dtype=np.float32).flatten()
-        self._frames = self._frames[1:] + [obs]
-        self._prev_action = int(action)
-        return self._features()
-
-    def _features(self) -> np.ndarray:
-        # Oldest frame first, newest last.
-        parts = list(self._frames)
-        if self.include_prev_action:
-            parts.append(np.array([self._prev_action], dtype=np.float32))
-        return np.concatenate(parts).astype(np.float32)
 
 
 def train_ppo_agent(
