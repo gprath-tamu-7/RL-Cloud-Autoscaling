@@ -23,9 +23,12 @@ Recommended configuration (best results found):
         --anneal-lr --eval-every 5 --keep-best
 
 Results over 10 seeds, 100k steps, greedy evaluation (threshold in brackets):
-    smooth    5539 +/- 1044  (5471), 9/10 seeds better
-    seasonal -16242 +/- 918  (-18158), 10/10 better
-    bursty   -13859 +/- 833  (-13365), 7/10 better
+    smooth     5887 +/- 0    (5471),   10/10 seeds better
+    seasonal -15270 +/- 5    (-18158), 10/10 better
+    bursty   -12963 +/- 454  (-13365), 10/10 better
+These use the defaults of 10 update epochs and minibatch 64. With the
+earlier 4 epochs / minibatch 256 the policy was under-optimized per group
+and failed on 1-4 of 10 seeds per workload (smooth 5539 +/- 1044).
 The survey formulation (--group-mode episode --advantage-mode outcome)
 gets only 12 updates in 100k steps and reaches 1519 +/- 823 on smooth.
 
@@ -92,8 +95,8 @@ def train_grpo_agent(
     learning_rate: float = 3e-4,
     gamma: float = 1.0,
     hidden_dim: int = 128,
-    minibatch_size: int = 256,
-    update_epochs: int = 4,
+    minibatch_size: int = 64,
+    update_epochs: int = 10,
     clip_epsilon: float = 0.2,
     entropy_coef: float = 0.01,
     kl_coef: float = 0.0,
@@ -325,8 +328,8 @@ def main():
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--gamma", type=float, default=1.0)
     p.add_argument("--hidden-dim", type=int, default=128)
-    p.add_argument("--minibatch-size", type=int, default=256)
-    p.add_argument("--update-epochs", type=int, default=4)
+    p.add_argument("--minibatch-size", type=int, default=64)
+    p.add_argument("--update-epochs", type=int, default=10)
     p.add_argument("--clip-epsilon", type=float, default=0.2)
     p.add_argument("--entropy-coef", type=float, default=0.01)
     p.add_argument("--kl-coef", type=float, default=0.0)
