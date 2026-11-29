@@ -202,3 +202,20 @@ def test_training_keep_best_and_pickle():
     assert reward == pytest.approx(result["best_eval_reward"])
     restored = pickle.loads(pickle.dumps(agent))
     assert evaluate_agent(env, restored, 1) == evaluate_agent(env, agent, 1)
+
+
+@pytest.mark.parametrize("mode", ["episode", "segment"])
+def test_training_with_observation_history(mode):
+    env = _env(40)
+    result = train_grpo_agent(
+        env, n_episodes=8, group_mode=mode, group_size=4, segment_length=10,
+        advantage_mode="process", one_hot_states=True, history_len=3,
+        include_prev_action=True, eval_every=2, keep_best=True, seed=0,
+        save=False,
+    )
+    agent = result["agent"]
+    assert agent.network_input_dim == 3 * (3 + 5 + 3) + 3
+    reward, _ = evaluate_agent(env, agent, n_episodes=1)
+    assert reward == pytest.approx(result["best_eval_reward"])
+    restored = pickle.loads(pickle.dumps(agent))
+    assert evaluate_agent(env, restored, 1) == evaluate_agent(env, agent, 1)

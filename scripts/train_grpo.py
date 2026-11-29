@@ -32,6 +32,11 @@ and failed on 1-4 of 10 seeds per workload (smooth 5539 +/- 1044).
 The survey formulation (--group-mode episode --advantage-mode outcome)
 gets only 12 updates in 100k steps and reaches 1519 +/- 823 on smooth.
 
+Bursty workload: adding --history-len 4 --include-prev-action (agent-side
+memory, environment unchanged) improves bursty to -12638 +/- 461 (10/10
+better) but makes smooth less reliable (5584 +/- 1073), so it is a
+per-workload setting. Seasonal is unchanged by memory.
+
 Usage:
     python scripts/train_grpo.py --episodes 10
     python scripts/train_grpo.py --episodes 100
@@ -59,21 +64,28 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 import run_baselines as rb  # noqa: E402
 from agent.cloud_autoscaling_env import CloudAutoscalingEnv  # noqa: E402
 from agent.grpo_agent import ADVANTAGE_MODES, GRPOAgent  # noqa: E402
+from agent.ppo_agent import ObservationHistory  # noqa: E402
 from train_ppo import build_env, evaluate_agent  # noqa: E402
 
 logger = logging.getLogger("train_grpo")
 GROUP_MODES = ("episode", "segment")
 
 
-def _rollout(env, agent, state, max_steps=None):
-    """Roll the policy from `state` in `env`; return trajectory and state."""
+def _rollout(env, agent, state, features, max_steps=None):
+    """
+    Roll the policy from `state` in `env`; return trajectory and state.
+
+    `state` is already a feature vector built by `features`, which is
+    advanced in place with each new observation and action.
+    """
     traj = {"states": [], "actions": [], "log_probs": [], "rewards": [],
             "sla": 0}
     done = False
     steps = 0
     while not done and (max_steps is None or steps < max_steps):
         action, log_prob = agent.sample_action(state)
-        next_state, reward, terminated, truncated, info = env.step(action)
+        next_obs, reward, terminated, truncated, info = env.step(action)
+        next_state = features.step(next_obs, action)
         traj["states"].append(np.asarray(state, dtype=np.float32).flatten())
         traj["actions"].append(action)
         traj["log_probs"].append(log_prob)
@@ -103,6 +115,8 @@ def train_grpo_agent(
     max_grad_norm: float = 0.5,
     normalize_states: bool = False,
     one_hot_states: bool = False,
+    history_len: int = 1,
+    include_prev_action: bool = False,
     anneal_lr: bool = False,
     eval_every: int = 0,
     keep_best: bool = False,
@@ -152,6 +166,8 @@ def train_grpo_agent(
         "max_grad_norm": max_grad_norm,
         "normalize_states": normalize_states,
         "one_hot_states": one_hot_states,
+        "history_len": history_len,
+        "include_prev_action": include_prev_action,
         "anneal_lr": anneal_lr,
         "eval_every": eval_every,
         "keep_best": keep_best,
@@ -168,9 +184,16 @@ def train_grpo_agent(
     for key, value in config.items():
         logger.info(f"  {key}: {value}")
 
-    nvec = env.observation_space.nvec
+    # Optional agent-side memory (same helper as PPO); history_len=1 and no
+    # previous action reproduce the raw observation.
+    features = ObservationHistory(
+        env.observation_space.nvec,
+        history_len=history_len,
+        include_prev_action=include_prev_action,
+        n_actions=env.action_space.n,
+    )
     agent = GRPOAgent(
-        state_dim=len(nvec),
+        state_dim=len(features.dims),
         action_dim=env.action_space.n,
         learning_rate=learning_rate,
         hidden_dim=hidden_dim,
@@ -183,13 +206,14 @@ def train_grpo_agent(
         entropy_coef=entropy_coef,
         kl_coef=kl_coef,
         max_grad_norm=max_grad_norm,
-        state_scale=(nvec - 1).clip(min=1).astype(np.float32)
-        if normalize_states else None,
-        one_hot_dims=[int(n) for n in nvec] if one_hot_states else None,
+        state_scale=features.scale if normalize_states else None,
+        one_hot_dims=features.dims if one_hot_states else None,
         anneal_lr=anneal_lr,
         total_updates=total_updates,
         seed=seed,
     )
+    # Evaluation must build the same features as training.
+    agent.features = features
 
     history: Dict[str, List] = {
         "update_steps": [], "group_return_mean": [], "group_return_std": [],
@@ -233,9 +257,11 @@ def train_grpo_agent(
         if group_mode == "episode":
             group = []
             for _ in range(group_size):
-                state, _ = env.reset(seed=episode_seed)
+                obs, _ = env.reset(seed=episode_seed)
                 episode_seed += 1
-                traj, _, _ = _rollout(env, agent, state)
+                member_features = copy.deepcopy(features)
+                state = member_features.reset(obs)
+                traj, _, _ = _rollout(env, agent, state, member_features)
                 group.append(traj)
                 total_steps += len(traj["rewards"])
                 history["episode_rewards"].append(float(np.sum(traj["rewards"])))
@@ -245,26 +271,33 @@ def train_grpo_agent(
             maybe_evaluate()
         else:
             # One pass along the trace, branching a group at each segment.
-            anchor_state, _ = env.reset(seed=episode_seed)
+            obs, _ = env.reset(seed=episode_seed)
             episode_seed += 1
             anchor_env = copy.deepcopy(env)
+            anchor_features = copy.deepcopy(features)
+            anchor_state = anchor_features.reset(obs)
             path_reward, path_sla, done = 0.0, 0, False
             while not done and can_afford():
                 group, ends = [], []
                 for _ in range(group_size):
+                    # Each member branches the simulator and its memory.
                     member_env = copy.deepcopy(anchor_env)
+                    member_features = copy.deepcopy(anchor_features)
                     traj, end_state, end_done = _rollout(
-                        member_env, agent, anchor_state, segment_length
+                        member_env, agent, anchor_state, member_features,
+                        segment_length,
                     )
                     group.append(traj)
-                    ends.append((member_env, end_state, end_done))
+                    ends.append(
+                        (member_env, member_features, end_state, end_done)
+                    )
                     total_steps += len(traj["rewards"])
                 metrics = agent.update(group)
                 record_update(metrics)
 
                 # Continue from a random member: an on-policy anchor path.
                 k = int(rng.integers(group_size))
-                anchor_env, anchor_state, done = ends[k]
+                anchor_env, anchor_features, anchor_state, done = ends[k]
                 path_reward += float(np.sum(group[k]["rewards"]))
                 path_sla += group[k]["sla"]
                 maybe_evaluate()
@@ -336,6 +369,10 @@ def main():
     p.add_argument("--max-grad-norm", type=float, default=0.5)
     p.add_argument("--normalize-states", action="store_true")
     p.add_argument("--one-hot-states", action="store_true")
+    p.add_argument("--history-len", type=int, default=1,
+                   help="Number of recent observations the agent sees")
+    p.add_argument("--include-prev-action", action="store_true",
+                   help="Add the previous action to the agent's input")
     p.add_argument("--anneal-lr", action="store_true")
     p.add_argument("--eval-every", type=int, default=0,
                    help="Greedy-evaluate every N trace-equivalents of steps")
@@ -367,6 +404,8 @@ def main():
         max_grad_norm=args.max_grad_norm,
         normalize_states=args.normalize_states,
         one_hot_states=args.one_hot_states,
+        history_len=args.history_len,
+        include_prev_action=args.include_prev_action,
         anneal_lr=args.anneal_lr,
         eval_every=args.eval_every,
         keep_best=args.keep_best,
