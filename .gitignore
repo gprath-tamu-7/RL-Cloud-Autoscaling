@@ -24,7 +24,7 @@ data/interim/
 !artifacts/logs/
 !artifacts/results/
 
-artifacts/models/
+!artifacts/models/
 # Keep demo plots and sample outputs
 !artifacts/plots/.gitkeep
 artifacts/plots/*
