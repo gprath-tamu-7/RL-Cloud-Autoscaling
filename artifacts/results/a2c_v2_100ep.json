@@ -1,0 +1,122 @@
+{
+ "meta": {
+  "train_trace_seed": 42,
+  "test_trace_seeds": [
+   2000,
+   2001,
+   2002
+  ],
+  "train_seeds": [
+   42
+  ],
+  "episodes": 100,
+  "ppo_config": {
+   "one_hot_states": true,
+   "reward_scale": 0.02,
+   "ppo_epochs": 10,
+   "discount_factor": 0.95,
+   "anneal_lr": true,
+   "eval_every": 5,
+   "keep_best": true
+  },
+  "grpo_config": {
+   "group_mode": "segment",
+   "segment_length": 50,
+   "advantage_mode": "process",
+   "one_hot_states": true,
+   "anneal_lr": true,
+   "eval_every": 5,
+   "keep_best": true
+  },
+  "a2c_config": {
+   "one_hot_states": true,
+   "reward_scale": 0.02,
+   "normalize_advantages": true,
+   "discount_factor": 0.95,
+   "anneal_lr": true,
+   "eval_every": 5,
+   "keep_best": true
+  }
+ },
+ "records": [
+  {
+   "algo": "threshold",
+   "train_workload": "-",
+   "train_seed": 0,
+   "train_trace": null,
+   "test": {
+    "smooth": [
+     {
+      "trace_seed": 2000,
+      "reward": 6090.5,
+      "sla": 0.0
+     },
+     {
+      "trace_seed": 2001,
+      "reward": 5320.637977600098,
+      "sla": 19.0
+     },
+     {
+      "trace_seed": 2002,
+      "reward": 6222.0,
+      "sla": 0.0
+     }
+    ]
+   }
+  },
+  {
+   "algo": "threshold_guarded",
+   "train_workload": "-",
+   "train_seed": 0,
+   "train_trace": null,
+   "test": {
+    "smooth": [
+     {
+      "trace_seed": 2000,
+      "reward": 6522.5,
+      "sla": 0.0
+     },
+     {
+      "trace_seed": 2001,
+      "reward": 5728.637977600098,
+      "sla": 19.0
+     },
+     {
+      "trace_seed": 2002,
+      "reward": 6638.0,
+      "sla": 0.0
+     }
+    ]
+   }
+  },
+  {
+   "algo": "a2c",
+   "train_workload": "smooth",
+   "train_seed": 42,
+   "train_trace": {
+    "trace_seed": 42,
+    "reward": 5886.812412261963,
+    "sla": 16.0
+   },
+   "test": {
+    "smooth": [
+     {
+      "trace_seed": 2000,
+      "reward": 6522.5,
+      "sla": 0.0
+     },
+     {
+      "trace_seed": 2001,
+      "reward": 5728.637977600098,
+      "sla": 19.0
+     },
+     {
+      "trace_seed": 2002,
+      "reward": 6638.0,
+      "sla": 0.0
+     }
+    ]
+   }
+  }
+ ]
+}

@@ -16,8 +16,7 @@ Usage:
     python scripts/evaluate_heldout.py --algos ppo grpo
     python scripts/evaluate_heldout.py --algos ppo grpo a2c --train-seeds 10 \\
         --test-traces 20 --jobs 10
-A2C is available once feature/a2c is merged (it needs train_a2c_agent in
-run_baselines.py).
+
 """
 
 import argparse
@@ -47,6 +46,11 @@ PPO_CONFIG = dict(
 GRPO_CONFIG = dict(
     group_mode="segment", segment_length=50, advantage_mode="process",
     one_hot_states=True, anneal_lr=True, eval_every=5, keep_best=True,
+)
+A2C_CONFIG = dict(
+    one_hot_states=True, reward_scale=0.02,
+    normalize_advantages=True, discount_factor=0.95,
+    anneal_lr=True, eval_every=5, keep_best=True,
 )
 
 
@@ -96,16 +100,11 @@ def _train(algo, train_workload, seed, episodes):
             env, n_episodes=episodes, seed=seed, save=False, **GRPO_CONFIG
         )
     elif algo == "a2c":
-        if not hasattr(rb, "train_a2c_agent"):
-            raise RuntimeError("A2C needs feature/a2c merged into this branch.")
-        save_model = rb.save_model
-        rb.save_model = lambda *a, **k: None  # do not write model files
-        try:
-            result = rb.train_a2c_agent(
-                env, n_episodes=episodes, seed=seed, skip_if_exists=False
-            )
-        finally:
-            rb.save_model = save_model
+        from train_a2c import train_a2c_agent
+        result = train_a2c_agent(
+            env, n_episodes=episodes, seed=seed,
+            save=False, **A2C_CONFIG,
+        )
     else:
         raise ValueError(f"Unknown algorithm: {algo}")
     return result["agent"]
@@ -236,7 +235,7 @@ def main():
         "train_trace_seed": TRAIN_TRACE_SEED, "test_trace_seeds": test_seeds,
         "train_seeds": train_seeds, "episodes": args.episodes,
         "ppo_config": PPO_CONFIG, "grpo_config": GRPO_CONFIG,
-        "a2c_config": "train_a2c_agent defaults (feature/a2c)",
+        "a2c_config": A2C_CONFIG,
     }
     out.write_text(json.dumps({"meta": meta, "records": records}, indent=1,
                               default=float))
