@@ -205,13 +205,13 @@ def train_a2c_agent(
 
 def main():
     p = argparse.ArgumentParser(description="Train custom A2C agent")
-    p.add_argument("--episodes", type=int, default=10)
+    p.add_argument("--episodes", type=int, default=100)
     p.add_argument("--workload", default="smooth",
                    choices=["smooth", "bursty", "seasonal"])
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--trace-seed", type=int, default=42)
     p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--gamma", type=float, default=0.99)
+    p.add_argument("--gamma", type=float, default=0.95)
     p.add_argument("--hidden-dim", type=int, default=128)
     p.add_argument("--gae-lambda", type=float, default=0.95)
     p.add_argument("--rollout-steps", type=int, default=32)
@@ -219,12 +219,15 @@ def main():
     p.add_argument("--value-coef", type=float, default=0.5)
     p.add_argument("--max-grad-norm", type=float, default=0.5)
     p.add_argument("--no-normalize-advantages", action="store_true")
-    p.add_argument("--reward-scale", type=float, default=1.0,
-                   help="Multiply rewards by this before learning")
-    p.add_argument("--one-hot-states", action="store_true")
-    p.add_argument("--anneal-lr", action="store_true")
-    p.add_argument("--eval-every", type=int, default=0)
-    p.add_argument("--keep-best", action="store_true")
+    p.add_argument("--reward-scale", type=float, default=0.02,
+               help="Multiply rewards by this before learning")
+    p.add_argument("--one-hot-states",
+               action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--anneal-lr",
+               action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--eval-every", type=int, default=5)
+    p.add_argument("--keep-best",
+               action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--eval-episodes", type=int, default=10)
     p.add_argument("--no-save", action="store_true")
     args = p.parse_args()
